@@ -1,31 +1,36 @@
 #include "config_portal/config_portal.hpp"
+#include "config_portal/dns_server.hpp"
 #include "configuration/Configuration.hpp"
 #include "energy_meter/energy_meter.hpp"
 #include "wifi_manager.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "esp_netif.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include <cctype>
+#include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <map>
 #include <string>
 #include <vector>
 
 static const char *TAG = "CONFIG_PORTAL";
 
-// Osadzone przez EMBED_TXTFILES (main/CMakeLists.txt); TXT => konczy sie '\0'.
-extern const uint8_t jsqr_js_start[] asm("_binary_jsQR_min_js_start");
-
 static const size_t MAX_BODY = 1024;
 static const size_t MAX_SSID = 32;
 static const size_t MAX_WIFI_PASS = 63;
 static const size_t MAX_FIELD = 127;
 static const size_t MAX_TOKEN = 64;
-static const int CLIENT_GRACE_S = 10;
+static const int CLIENT_GRACE_S = 20;
 
 static volatile bool settings_saved = false;
+
+// Adres AP (domyslnie 192.168.4.1) - cel przekierowan captive portalu.
+static char s_ap_ip[16] = "192.168.4.1";
+static char s_portal_url[32] = "http://192.168.4.1/";
 
 static std::string url_decode(const std::string &in)
 {
@@ -110,72 +115,75 @@ static std::string json_escape(const std::string &in)
     return out;
 }
 
-static std::string build_page(const std::string &message)
+// token_prefill - token przekazany w adresie (http://192.168.4.1/?token=...), np. z kodu QR
+// zeskanowanego aparatem telefonu; pusty = pokaz zapisany token.
+static std::string build_page(const std::string &message, const std::string &token_prefill)
 {
     const DeviceConfig def = Configuration::defaults();
     const DeviceConfig cur = Configuration::stored();
+    const std::string token = token_prefill.empty() ? cur.token : token_prefill;
 
+    // Na gorze tylko to, co podaje sie przy pierwszym uruchomieniu (WiFi, token, stan licznika);
+    // reszta w zwinietej sekcji "Ustawienia zaawansowane".
     std::string page =
         "<!DOCTYPE html><html lang=\"pl\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<title>Konfiguracja</title><style>"
-        ":root{--accent:#2563eb;--accent-dark:#1d4ed8;--bg:#eef2f7;--card:#fff;--text:#1e293b;--muted:#64748b;--border:#dbe3ec}"
-        "*{box-sizing:border-box}"
         "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,Arial,sans-serif;"
-        "background:var(--bg);color:var(--text);margin:0;padding:2em 1em}"
-        ".card{max-width:440px;margin:0 auto;background:var(--card);border-radius:16px;"
-        "box-shadow:0 4px 20px rgba(15,23,42,.08);padding:1.6em 1.6em 1.8em}"
-        "h2{margin:0 0 .15em;font-size:1.35em}"
-        "p.sub{margin:0 0 1.2em;color:var(--muted);font-size:.9em}"
-        "label{display:block;margin-top:1.1em;font-weight:600;font-size:.78em;color:var(--muted);"
-        "text-transform:uppercase;letter-spacing:.04em}"
-        "input,select{width:100%;padding:.6em .7em;margin-top:.35em;border:1px solid var(--border);"
-        "border-radius:9px;font-size:1em;background:#fff;color:var(--text);font-family:inherit}"
-        "input:focus,select:focus{outline:none;border-color:var(--accent);box-shadow:0 0 0 3px rgba(37,99,235,.15)}"
-        "button{margin-top:1.2em;padding:.7em 1.2em;border:none;border-radius:9px;font-size:.95em;"
-        "font-weight:600;cursor:pointer;background:var(--accent);color:#fff;transition:background .15s}"
-        "button:hover{background:var(--accent-dark)}"
-        "button.secondary{background:#e7edf5;color:var(--text)}"
-        "button.secondary:hover{background:#d7e0ec}"
-        "small{display:block;margin-top:.5em;color:var(--muted);font-size:.82em}"
-        "#qr_status,#wifi_status{font-weight:500}"
-        "hr{border:none;border-top:1px solid var(--border);margin:1.6em 0}"
-        "</style></head><body><div class=\"card\">"
-        "<h2>Konfiguracja urz\xc4\x85" "dzenia</h2>"
-        "<p class=\"sub\">Ustawienia WiFi, MQTT i licznika energii</p>";
+        "background:#eef2f7;color:#1e293b;margin:0;padding:1em}"
+        "form{max-width:420px;margin:0 auto;background:#fff;border-radius:14px;padding:1.2em 1.4em 1.6em;"
+        "box-shadow:0 4px 20px rgba(15,23,42,.08)}"
+        "h2{margin:0 0 .6em;font-size:1.3em}"
+        "label{display:block;margin-top:1em;font-weight:600;font-size:.9em}"
+        "input,select{box-sizing:border-box;width:100%;padding:.65em;margin-top:.3em;border:1px solid #cbd5e1;"
+        "border-radius:8px;font-size:1em;background:#fff;color:inherit;font-family:inherit}"
+        "button{display:block;box-sizing:border-box;width:100%;margin-top:.8em;padding:.75em;border:none;"
+        "border-radius:8px;font-size:1em;font-weight:600;text-align:center;background:#2563eb;color:#fff;cursor:pointer}"
+        ".sec{background:#e2e8f0;color:#1e293b}"
+        "small{display:block;margin-top:.4em;color:#64748b;font-size:.82em;font-weight:400}"
+        "details{margin-top:1.4em;border-top:1px solid #e2e8f0;padding-top:1em}"
+        "summary{cursor:pointer;font-weight:600;color:#2563eb}"
+        ".msg{padding:.6em .8em;border-radius:8px;background:#dcfce7}"
+        "</style></head><body><form method=\"post\" action=\"/save\">"
+        "<h2>Konfiguracja urz&#261;dzenia</h2>";
 
     if (!message.empty())
-        page += "<p><b>" + html_escape(message) + "</b></p>";
+        page += "<p class=\"msg\">" + html_escape(message) + "</p>";
 
-    page += "<form method=\"post\" action=\"/save\">";
-    page += "<label>WiFi SSID<input id=\"ssid\" name=\"ssid\" type=\"text\" maxlength=\"" +
-            std::to_string(MAX_SSID) + "\" value=\"" + html_escape(cur.wifi_ssid) + "\" placeholder=\"" +
-            html_escape(def.wifi_ssid) + "\" autocomplete=\"off\"></label>"
-            "<select id=\"ssid_sel\" style=\"display:none\" onchange=\"pickSsid()\"></select>"
-            "<button type=\"button\" class=\"secondary\" onclick=\"scanWifi()\">Skanuj sieci</button>"
-            "<small id=\"wifi_status\">Wybierz sie\xc4\x87 z listy po skanowaniu albo wpisz nazw\xc4\x99 r\xc4\x99" "cznie.</small>";
-    page += input_field("WiFi has\xc5\x82o", "wpass", "", "(bez zmian)", MAX_WIFI_PASS, true);
-    page += input_field("MQTT broker (URI)", "broker", cur.mqtt_broker, def.mqtt_broker, MAX_FIELD, false);
+    // WiFi: lista z automatycznego skanu (po wybraniu wpisuje nazwe do pola ponizej) + przycisk ponownego
+    // skanu. Pole tekstowe zawsze widoczne - siec ukryta albo nieudany skan.
+    page += "<label>Sie&#263; WiFi<select id=\"ssid_sel\" onchange=\"pickSsid()\">"
+            "<option value=\"\">Szukam sieci...</option></select></label>"
+            "<input id=\"ssid\" name=\"ssid\" type=\"text\" maxlength=\"" + std::to_string(MAX_SSID) +
+            "\" value=\"" + html_escape(cur.wifi_ssid) +
+            "\" placeholder=\"lub wpisz nazw\xc4\x99 sieci r\xc4\x99" "cznie\" autocomplete=\"off\" autocapitalize=\"off\">"
+            "<button type=\"button\" class=\"sec\" id=\"scan_btn\" onclick=\"scanWifi()\">Skanuj sieci ponownie</button>"
+            "<small id=\"wifi_status\"></small>";
+    page += input_field("Has&#322;o WiFi", "wpass", "", "(bez zmian)", MAX_WIFI_PASS, true);
 
-    // Token urzadzenia z api.warcgr.pl (konto uzytkownika -> token -> to ESP). Mozna wkleic recznie
-    // albo zeskanowac zdjecie kodu QR z panelu (dekodowanie dziala w przegladarce, bez dostepu do internetu).
-    page += "<label>Token urz\xc4\x85" "dzenia (z panelu api.warcgr.pl)"
-            "<input id=\"token\" name=\"token\" type=\"text\" maxlength=\"" + std::to_string(MAX_TOKEN) +
-            "\" value=\"" + html_escape(cur.token) + "\" placeholder=\"wklej token lub zeskanuj QR\" "
-            "autocomplete=\"off\"></label>";
-    page += "<input type=\"file\" accept=\"image/*\" capture=\"environment\" id=\"qr_file\" style=\"display:none\">"
-            "<button type=\"button\" onclick=\"document.getElementById('qr_file').click()\">"
-            "\xf0\x9f\x93\xb7 Zeskanuj token (zdj\xc4\x99" "cie kodu QR)</button>"
-            "<small id=\"qr_status\"></small>";
+    // Token z api.warcgr.pl: wklejany (albo z adresu ?token=...). Bez autokorekty/wielkiej litery na
+    // poczatku (klawiatury telefonow psuja token). Wklejony adres z ?token=... jest skracany do tokenu w JS.
+    // pattern = to samo co Configuration::valid_token(); '\-' wymagane przez flage 'v' w nowych przegladarkach.
+    page += "<label>Token urz&#261;dzenia<input id=\"token\" name=\"token\" type=\"text\" maxlength=\"" +
+            std::to_string(MAX_TOKEN) + "\" value=\"" + html_escape(token) +
+            "\" placeholder=\"wklej token\" autocomplete=\"off\" autocapitalize=\"off\" autocorrect=\"off\" "
+            "spellcheck=\"false\" pattern=\"[A-Za-z0-9_\\-]{6,64}\" "
+            "title=\"6-64 znaki: litery, cyfry, _ lub -\"></label>"
+            "<small>Zeskanuj aparatem telefonu kod QR ze strony <b>api.warcgr.pl</b> (zak&#322;adka "
+            "<b>Urz&#261;dzenia</b>), skopiuj odczytany kod i wklej go tutaj.</small>";
 
     // Stan licznika energii [kWh] - przepisz z wyswietlacza. Ukryte pole "meter_orig" pozwala wykryc, czy uzytkownik
     // faktycznie cos zmienil (dzieki temu impuls, ktory nadszedl w trakcie edycji, nie jest gubiony).
     const std::string meter =
         EnergyMeter::format_kwh(EnergyMeter::instance().pulses(), EnergyMeter::instance().imp_per_kwh());
-    page += input_field("Aktualny stan licznika energii [kWh] (z wy\xc5\x9bwietlacza)", "meter", meter, "np. 12345,678", 14, false);
+    page += input_field("Stan licznika [kWh] (z wy&#347;wietlacza)", "meter", meter, "np. 12345,678", 14, false);
     page += "<input type=\"hidden\" name=\"meter_orig\" value=\"" + html_escape(meter) + "\">";
+    page += "<button type=\"submit\" name=\"action\" value=\"save\">Zapisz</button>";
+
+    // Ustawienia zaawansowane - po przycisku "Zapisz", wiec Enter w polu tekstowym nadal zapisuje (a nie resetuje).
+    page += "<details><summary>Ustawienia zaawansowane</summary>";
     page += input_field("Impulsy diody na 1 kWh", "imp", cur.imp_per_kwh, def.imp_per_kwh, 6, false);
-    page += input_field("Cena za 1 kWh [z\xc5\x82]", "price", cur.energy_price, "np. 1,10 (puste = bez koszt\xc3\xb3w)", 8, false);
+    page += input_field("Cena za 1 kWh [z&#322;]", "price", cur.energy_price, "np. 1,10 (puste = bez koszt\xc3\xb3w)", 8, false);
 
     // Strategia wysylania danych: zasilanie sieciowe (polaczenie stale) albo bateria (deep sleep + raport co okres).
     // Wartosc pola to okres w sekundach; szacunek czasu pracy liczy skrypt w przegladarce (funkcja est()).
@@ -200,67 +208,47 @@ static std::string build_page(const std::string &message)
                 o.label + "</option>";
     }
     page += "</select></label>"
-            "<label>Pojemno&#347;&#263; ogniwa [mAh] (tylko do szacunku)"
-            "<input id=\"cap\" type=\"number\" min=\"10\" max=\"20000\" step=\"10\" value=\"250\" oninput=\"est()\"></label>"
-            "<small id=\"est\" style=\"font-weight:600;color:var(--text)\"></small>"
+            "<label>Ogniwo (tylko do szacunku)"
+            "<select id=\"cap\" onchange=\"est()\"><option value=\"750\">LiPo 3,7 V 750 mAh</option></select></label>"
+            "<small id=\"est\" style=\"font-weight:600;color:inherit\"></small>"
             "<small>Szacunek zak&#322;ada ok. 0,2 mAh na jeden raport (WiFi + MQTT) i 0,1 mA w u&#347;pieniu, "
             "z 80% pojemno&#347;ci ogniwa. Rzeczywisty czas zale&#380;y od zasi&#281;gu WiFi i uk&#322;adu zasilania. "
             "W trybie bateryjnym wej&#347;cie w t&#281; konfiguracj&#281; wymaga zwarcia D8 z GND i resetu p&#322;ytki.</small>";
-    page += "<p><small>Puste pole = warto\xc5\x9b\xc4\x87 domy\xc5\x9blna (widoczna jako podpowied\xc5\xba).</small></p>"
-            "<button type=\"submit\" name=\"action\" value=\"save\">Ustaw</button> "
-            "<button type=\"submit\" name=\"action\" value=\"reset\" class=\"secondary\">Przywr\xc3\xb3" "\xc4\x87 domy\xc5\x9blne</button>"
-            "</form></div>"
-            "<script src=\"/jsqr.js\"></script>"
+    page += input_field("MQTT broker (URI)", "broker", cur.mqtt_broker, def.mqtt_broker, MAX_FIELD, false);
+    page += "<small>Puste pole = warto&#347;&#263; domy&#347;lna (widoczna jako podpowied&#378;).</small>"
+            "<button type=\"submit\" name=\"action\" value=\"save\">Zapisz</button>"
+            "<button type=\"submit\" name=\"action\" value=\"reset\" class=\"sec\" "
+            "onclick=\"return confirm('Przywr\\u00f3ci\\u0107 ustawienia domy\\u015blne?')\">"
+            "Przywr&#243;&#263; domy&#347;lne</button>"
+            "</details></form>"
             "<script>"
-            // Skanowanie QR z pliku/zdjecia dziala w pelni lokalnie (biblioteka jsQR osadzona w
-            // urzadzeniu), wiec dziala takze przez zwykle HTTP bez dostepu do internetu.
-            "document.getElementById('qr_file').addEventListener('change',function(e){"
-            "var st=document.getElementById('qr_status');var f=e.target.files[0];if(!f)return;"
-            "st.textContent='Skanowanie...';"
-            "var reader=new FileReader();"
-            "reader.onload=function(ev){"
-            "var img=new Image();"
-            "img.onload=function(){"
-            "var maxDim=1000;"
-            "var scale=Math.min(1,maxDim/Math.max(img.width,img.height));"
-            "var w=Math.max(1,Math.round(img.width*scale));"
-            "var h=Math.max(1,Math.round(img.height*scale));"
-            "var canvas=document.createElement('canvas');"
-            "canvas.width=w;canvas.height=h;"
-            "var ctx=canvas.getContext('2d');"
-            "ctx.drawImage(img,0,0,w,h);"
-            "var data=ctx.getImageData(0,0,w,h);"
-            "var code=null;"
-            "try{code=jsQR(data.data,w,h);}catch(err){st.textContent='Blad dekodowania: '+err.message;return;}"
-            "if(code&&code.data){document.getElementById('token').value=code.data;st.textContent='Zeskanowano.';}"
-            "else{st.textContent='Nie znaleziono kodu QR. Sprobuj z blizszej odleglosci, przy lepszym swietle.';}"
-            "};"
-            "img.src=ev.target.result;"
-            "};"
-            "reader.readAsDataURL(f);"
-            "});"
+            "function $(i){return document.getElementById(i);}"
+            // Wklejony tekst: usun biale znaki; jesli to adres z ?token=..., zostaw sam token.
+            "function fixToken(){"
+            "var t=$('token'),v=t.value.replace(/\\s+/g,''),m=/[?&]token=([^&#]+)/.exec(v);"
+            "if(m){try{v=decodeURIComponent(m[1]);}catch(e){}}"
+            "if(v!==t.value)t.value=v;}"
+            "$('token').addEventListener('input',fixToken);"
+            "$('token').addEventListener('change',fixToken);"
+            // WiFi: skan przy otwarciu strony i na przycisk; wybor z listy wpisuje nazwe do pola tekstowego.
+            "function opt(sel,v,t){var o=document.createElement('option');o.value=v;o.textContent=t;sel.appendChild(o);return o;}"
+            "var scanning=false;"
             "function scanWifi(){"
-            "var st=document.getElementById('wifi_status');"
-            "st.textContent='Skanowanie sieci...';"
+            "if(scanning)return;scanning=true;"
+            "var st=$('wifi_status'),sel=$('ssid_sel'),btn=$('scan_btn'),cur=$('ssid').value;"
+            "sel.innerHTML='';opt(sel,'','Szukam sieci...');btn.disabled=true;st.textContent='';"
             "fetch('/wifi_scan').then(function(r){return r.json();}).then(function(list){"
-            "var sel=document.getElementById('ssid_sel');"
-            "var cur=document.getElementById('ssid').value;"
             "sel.innerHTML='';"
-            "var p=document.createElement('option');p.value='';p.textContent='-- wybierz sie\\u0107 z listy --';sel.appendChild(p);"
-            "list.forEach(function(ssid){var o=document.createElement('option');o.value=ssid;o.textContent=ssid;"
-            "if(ssid===cur)o.selected=true;sel.appendChild(o);});"
-            "var c=document.createElement('option');c.value='\\u0001';c.textContent='Inna (wpisz r\\u0119cznie)...';sel.appendChild(c);"
-            "sel.style.display='block';"
-            "st.textContent=list.length?('Znaleziono '+list.length+' sieci. Wybierz z listy lub wpisz r\\u0119cznie.'):"
-            "'Brak wynik\\u00f3w w pobli\\u017cu. Wpisz nazw\\u0119 r\\u0119cznie.';"
-            "}).catch(function(){st.textContent='B\\u0142\\u0105d skanowania sieci. Wpisz nazw\\u0119 r\\u0119cznie.';});"
+            "opt(sel,'',list.length?'-- wybierz sie\\u0107 ('+list.length+') --':'Nie znaleziono sieci');"
+            "list.forEach(function(s){var o=opt(sel,s,s);if(s===cur)o.selected=true;});"
+            "if(!list.length)st.textContent='Spr\\u00f3buj ponownie albo wpisz nazw\\u0119 r\\u0119cznie.';"
+            "}).catch(function(){"
+            "sel.innerHTML='';opt(sel,'','B\\u0142\\u0105d skanowania');"
+            "st.textContent='Spr\\u00f3buj ponownie albo wpisz nazw\\u0119 r\\u0119cznie.';"
+            "}).then(function(){scanning=false;btn.disabled=false;});"
             "}"
-            "function pickSsid(){"
-            "var sel=document.getElementById('ssid_sel');var inp=document.getElementById('ssid');"
-            "if(sel.value==='\\u0001'){inp.value='';inp.focus();}"
-            "else if(sel.value){inp.value=sel.value;}"
-            "}"
-            "window.addEventListener('load',scanWifi);"
+            "function pickSsid(){var v=$('ssid_sel').value;if(v)$('ssid').value=v;}"
+            "scanWifi();"
             // Szacowany czas pracy na jednym naladowaniu: Iavg = Qraport*3600/T + Isleep [mA], t = 0.8*C/Iavg.
             // Zasilanie sieciowe (T=0): urzadzenie trzyma WiFi caly czas, ok. 80 mA.
             "function est(){"
@@ -287,16 +275,56 @@ static esp_err_t send_html(httpd_req_t *req, const std::string &html)
     return httpd_resp_send(req, html.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t root_get_handler(httpd_req_t *req)
+// Captive portal: kazde nieznane zapytanie (testy lacznosci Androida /generate_204, iOS/macOS
+// /hotspot-detect.html, Windows /connecttest.txt itd.) dostaje 302 na strone konfiguracji.
+// Odpowiedz inna niz oczekiwana przez system = wykryty portal => propozycja otwarcia strony.
+// iOS wymaga niepustej tresci odpowiedzi.
+static esp_err_t send_redirect(httpd_req_t *req)
 {
-    return send_html(req, build_page(""));
+    httpd_resp_set_status(req, "302 Found");
+    httpd_resp_set_hdr(req, "Location", s_portal_url);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    httpd_resp_set_type(req, "text/html");
+    const std::string body = std::string("<a href=\"") + s_portal_url + "\">Konfiguracja</a>";
+    return httpd_resp_send(req, body.c_str(), HTTPD_RESP_USE_STRLEN);
 }
 
-static esp_err_t jsqr_get_handler(httpd_req_t *req)
+static esp_err_t captive_404_handler(httpd_req_t *req, httpd_err_code_t)
 {
-    httpd_resp_set_type(req, "application/javascript");
-    httpd_resp_set_hdr(req, "Cache-Control", "max-age=3600");
-    return httpd_resp_send(req, reinterpret_cast<const char *>(jsqr_js_start), HTTPD_RESP_USE_STRLEN);
+    return send_redirect(req);
+}
+
+// Czy zapytanie przyszlo pod adresem AP (np. "192.168.4.1" lub "192.168.4.1:80").
+static bool host_is_portal(httpd_req_t *req)
+{
+    char host[64] = {};
+    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK)
+        return true; // brak naglowka (HTTP/1.0) - nie przekierowujemy
+    const size_t n = strlen(s_ap_ip);
+    return strncmp(host, s_ap_ip, n) == 0 && (host[n] == '\0' || host[n] == ':');
+}
+
+// Token z adresu strony (?token=...) - np. z kodu QR zeskanowanego systemowym aparatem telefonu.
+// Niepoprawny lub zbyt dlugi token jest ignorowany.
+static std::string query_token(httpd_req_t *req)
+{
+    char query[256];
+    char value[MAX_TOKEN * 3 + 1];
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK ||
+        httpd_query_key_value(query, "token", value, sizeof(value)) != ESP_OK)
+        return "";
+    const std::string token = url_decode(value);
+    return Configuration::valid_token(token) ? token : "";
+}
+
+static esp_err_t root_get_handler(httpd_req_t *req)
+{
+    // "/" pod obca domena (DNS kieruje wszystko na AP) -> przekierowanie na adres IP portalu.
+    if (!host_is_portal(req))
+        return send_redirect(req);
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    const std::string token = query_token(req);
+    return send_html(req, build_page(token.empty() ? "" : "Token wczytany. Wybierz sie\xc4\x87 WiFi i zapisz.", token));
 }
 
 static esp_err_t wifi_scan_get_handler(httpd_req_t *req)
@@ -342,7 +370,6 @@ static esp_err_t save_post_handler(httpd_req_t *req)
     DeviceConfig cfg = Configuration::stored();
     if (action == "reset")
     {
-        cfg.report_period = form["period"];
         cfg = DeviceConfig{};
     }
     else
@@ -358,6 +385,7 @@ static esp_err_t save_post_handler(httpd_req_t *req)
             cfg.token.pop_back();
         cfg.imp_per_kwh = form["imp"];
         cfg.energy_price = form["price"];
+        cfg.report_period = form["period"];
 
         // Puste haslo = bez zmian (ale tylko gdy SSID sie nie zmienilo).
         if (!form["wpass"].empty() || cfg.wifi_ssid != old_ssid)
@@ -391,14 +419,14 @@ static esp_err_t save_post_handler(httpd_req_t *req)
     if (!cfg.imp_per_kwh.empty() && !Configuration::parse_imp_per_kwh(cfg.imp_per_kwh, imp_check))
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa liczba impulsow na kWh (1-100000)");
-     
+        return ESP_FAIL;
+    }
 
     uint32_t period_check = 0;
     if (!cfg.report_period.empty() && !Configuration::parse_report_period(cfg.report_period, period_check))
     {
         httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa strategia wysylania danych");
         return ESP_FAIL;
-    }   return ESP_FAIL;
     }
 
     // Stan licznika [kWh] zostaje zachowany takze przy zmianie liczby impulsow na kWh
@@ -445,8 +473,23 @@ void ConfigPortal::run(int timeout_s)
     settings_saved = false;
     wifi_manager_start_ap(config_defaults::AP_SSID, config_defaults::AP_PASS);
 
+    esp_netif_ip_info_t ip_info = {};
+    esp_netif_t *ap_netif = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
+    if (ap_netif && esp_netif_get_ip_info(ap_netif, &ip_info) == ESP_OK && ip_info.ip.addr != 0)
+    {
+        snprintf(s_ap_ip, sizeof(s_ap_ip), IPSTR, IP2STR(&ip_info.ip));
+        snprintf(s_portal_url, sizeof(s_portal_url), "http://%s/", s_ap_ip);
+    }
+    else
+    {
+        esp_netif_str_to_ip4(s_ap_ip, &ip_info.ip);
+    }
+
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.stack_size = 8192;
+    // Telefony otwieraja wiele polaczen naraz (testy lacznosci + mini-przegladarka portalu);
+    // przy braku wolnych gniazd zamykamy najdawniej uzywane zamiast odrzucac nowe.
+    config.lru_purge_enable = true;
 
     httpd_handle_t server = nullptr;
     if (httpd_start(&server, &config) != ESP_OK)
@@ -462,12 +505,6 @@ void ConfigPortal::run(int timeout_s)
     root_uri.handler = root_get_handler;
     httpd_register_uri_handler(server, &root_uri);
 
-    httpd_uri_t jsqr_uri = {};
-    jsqr_uri.uri = "/jsqr.js";
-    jsqr_uri.method = HTTP_GET;
-    jsqr_uri.handler = jsqr_get_handler;
-    httpd_register_uri_handler(server, &jsqr_uri);
-
     httpd_uri_t wifi_scan_uri = {};
     wifi_scan_uri.uri = "/wifi_scan";
     wifi_scan_uri.method = HTTP_GET;
@@ -480,12 +517,21 @@ void ConfigPortal::run(int timeout_s)
     save_uri.handler = save_post_handler;
     httpd_register_uri_handler(server, &save_uri);
 
-    ESP_LOGI(TAG, "Config mode for %d s: WiFi '%s', open http://192.168.4.1", timeout_s, config_defaults::AP_SSID);
+    httpd_register_err_handler(server, HTTPD_404_NOT_FOUND, captive_404_handler);
 
-    // Po uplywie czasu portal dziala dalej, dopoki jest polaczony jakis klient.
-    // Po jego odlaczeniu czekamy jeszcze CLIENT_GRACE_S (np. na ponowne polaczenie telefonu).
+    // DNS odpowiadajacy adresem AP na kazde zapytanie => automatyczne wykrycie portalu przez telefon.
+    // Gdy sie nie uruchomi, portal nadal dziala pod recznie wpisanym adresem IP.
+    if (!CaptiveDns::start(ip_info.ip.addr))
+        ESP_LOGW(TAG, "Captive DNS not started - portal available only at %s", s_portal_url);
+
+    ESP_LOGI(TAG, "Config mode for %d s: WiFi '%s', open %s", timeout_s, config_defaults::AP_SSID, s_portal_url);
+
+    // Koniec konfiguracji: telefon polaczyl sie, a potem rozlaczyl na dluzej niz CLIENT_GRACE_S
+    // (grace pozwala przetrwac chwilowe zerwanie), albo nikt sie nie polaczyl przez timeout_s.
+    // Dopoki jakis klient jest polaczony, portal dziala dalej.
     int idle_ticks = 0;
     int elapsed_ticks = 0;
+    bool had_client = false;
     while (!settings_saved)
     {
         vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -493,12 +539,13 @@ void ConfigPortal::run(int timeout_s)
 
         if (wifi_manager_ap_clients() > 0)
         {
+            had_client = true;
             idle_ticks = 0;
             continue;
         }
         ++idle_ticks;
 
-        if (elapsed_ticks >= timeout_s * 10 && idle_ticks >= CLIENT_GRACE_S * 10)
+        if (idle_ticks >= CLIENT_GRACE_S * 10 && (had_client || elapsed_ticks >= timeout_s * 10))
             break;
     }
 
@@ -509,6 +556,7 @@ void ConfigPortal::run(int timeout_s)
     }
 
     ESP_LOGI(TAG, "Config mode finished");
+    CaptiveDns::stop();
     httpd_stop(server);
     wifi_manager_stop();
 }

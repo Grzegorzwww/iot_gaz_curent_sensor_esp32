@@ -221,6 +221,7 @@ void EnergyMeter::task()
 
         if (active)
         {
+            ESP_LOGI(TAG, "Light detected on GPIO%d at %lld us", (int)PULSE_GPIO, (long long)t_us);
             if (cand && t_us - cand_last_off_us >= GAP_US)
                 finalize();
             if (!cand)
@@ -230,15 +231,19 @@ void EnergyMeter::task()
             }
             cur_on_us = t_us;
         }
-        else if (cand)
+        else
         {
-            const int64_t run = t_us - cur_on_us;
-            if (run > best_run_us)
+            ESP_LOGI(TAG, "Light lost on GPIO%d at %lld us", (int)PULSE_GPIO, (long long)t_us);
+            if (cand)
             {
-                best_run_us = run;
-                best_run_start_us = cur_on_us;
+                const int64_t run = t_us - cur_on_us;
+                if (run > best_run_us)
+                {
+                    best_run_us = run;
+                    best_run_start_us = cur_on_us;
+                }
+                cand_last_off_us = t_us;
             }
-            cand_last_off_us = t_us;
         }
     };
 

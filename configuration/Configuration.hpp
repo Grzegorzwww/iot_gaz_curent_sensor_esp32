@@ -43,7 +43,7 @@ namespace config_defaults
     inline constexpr const char *REPORT_PERIOD = "0";
 
     // --- Tryb konfiguracji (siec wystawiana przez urzadzenie po restarcie) ---
-    inline constexpr const char *AP_SSID = "ESP32Config";
+    inline constexpr const char *AP_SSID = "LicznikConfig";
     inline constexpr const char *AP_PASS = "22446688"; // min. 8 znakow
     inline constexpr int CONFIG_MODE_TIMEOUT_S = 180;
 } // namespace config_defaults

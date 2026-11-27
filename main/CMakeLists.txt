@@ -7,6 +7,7 @@ idf_component_register(
         "${PROJECT_ROOT}/configuration/Configuration.cpp"
         "${PROJECT_ROOT}/wifi_manager/wifi_manager.cpp"
         "${PROJECT_ROOT}/config_portal/config_portal.cpp"
+        "${PROJECT_ROOT}/config_portal/dns_server.cpp"
         "${PROJECT_ROOT}/mqtt/mqtt.cpp"
         "${PROJECT_ROOT}/energy_meter/energy_meter.cpp"
         "${PROJECT_ROOT}/energy_meter/consumption_history.cpp"
@@ -20,7 +21,6 @@ idf_component_register(
         esp_driver_gpio esp_timer hal soc ulp esp_hw_support
     EMBED_TXTFILES
         "${PROJECT_ROOT}/certyficate/isrgrootx1.pem"
-        "${PROJECT_ROOT}/config_portal/jsQR.min.js"
 )
 
 # Program rdzenia LP (liczenie impulsow w trybie bateryjnym). Zmienne z lp_core/main.c sa dostepne
