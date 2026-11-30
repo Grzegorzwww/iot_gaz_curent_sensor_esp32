@@ -1,7 +1,6 @@
 #include "config_portal/config_portal.hpp"
 #include "config_portal/dns_server.hpp"
 #include "configuration/Configuration.hpp"
-#include "energy_meter/energy_meter.hpp"
 #include "wifi_manager.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
@@ -172,48 +171,18 @@ static std::string build_page(const std::string &message, const std::string &tok
             "<small>Zeskanuj aparatem telefonu kod QR ze strony <b>api.warcgr.pl</b> (zak&#322;adka "
             "<b>Urz&#261;dzenia</b>), skopiuj odczytany kod i wklej go tutaj.</small>";
 
-    // Stan licznika energii [kWh] - przepisz z wyswietlacza. Ukryte pole "meter_orig" pozwala wykryc, czy uzytkownik
-    // faktycznie cos zmienil (dzieki temu impuls, ktory nadszedl w trakcie edycji, nie jest gubiony).
-    const std::string meter =
-        EnergyMeter::format_kwh(EnergyMeter::instance().pulses(), EnergyMeter::instance().imp_per_kwh());
-    page += input_field("Stan licznika [kWh] (z wy&#347;wietlacza)", "meter", meter, "np. 12345,678", 14, false);
-    page += "<input type=\"hidden\" name=\"meter_orig\" value=\"" + html_escape(meter) + "\">";
+    page += "<label>Liczba czujnik&#243;w temperatury<select name=\"sensors\">";
+    for (int n = config_defaults::SENSOR_COUNT_MIN; n <= config_defaults::SENSOR_COUNT_MAX; ++n)
+    {
+        page += "<option value=\"" + std::to_string(n) + "\"" + (n == cur.sensor_count ? " selected" : "") + ">" +
+                std::to_string(n) + (n == 1 ? " czujnik (D0)" : " czujniki (D0 i D1)") + "</option>";
+    }
+    page += "</select></label>";
+
     page += "<button type=\"submit\" name=\"action\" value=\"save\">Zapisz</button>";
 
     // Ustawienia zaawansowane - po przycisku "Zapisz", wiec Enter w polu tekstowym nadal zapisuje (a nie resetuje).
     page += "<details><summary>Ustawienia zaawansowane</summary>";
-    page += input_field("Impulsy diody na 1 kWh", "imp", cur.imp_per_kwh, def.imp_per_kwh, 6, false);
-    page += input_field("Cena za 1 kWh [z&#322;]", "price", cur.energy_price, "np. 1,10 (puste = bez koszt\xc3\xb3w)", 8, false);
-
-    // Strategia wysylania danych: zasilanie sieciowe (polaczenie stale) albo bateria (deep sleep + raport co okres).
-    // Wartosc pola to okres w sekundach; szacunek czasu pracy liczy skrypt w przegladarce (funkcja est()).
-    const std::string period_sel = cur.report_period.empty() ? def.report_period : cur.report_period;
-    struct PeriodOption
-    {
-        const char *value;
-        const char *label;
-    };
-    static const PeriodOption period_options[] = {
-        {"0", "Zasilanie sieciowe: po&#322;&#261;czenie sta&#322;e (domy&#347;lnie)"},
-        {"60", "Bateria: raport co 1 minut&#281;"},
-        {"180", "Bateria: raport co 3 minuty"},
-        {"300", "Bateria: raport co 5 minut"},
-        {"600", "Bateria: raport co 10 minut"},
-        {"3600", "Bateria: raport co 1 godzin&#281;"},
-    };
-    page += "<label>Strategia wysy&#322;ania danych<select id=\"period\" name=\"period\" onchange=\"est()\">";
-    for (const PeriodOption &o : period_options)
-    {
-        page += std::string("<option value=\"") + o.value + "\"" + (period_sel == o.value ? " selected" : "") + ">" +
-                o.label + "</option>";
-    }
-    page += "</select></label>"
-            "<label>Ogniwo (tylko do szacunku)"
-            "<select id=\"cap\" onchange=\"est()\"><option value=\"750\">LiPo 3,7 V 750 mAh</option></select></label>"
-            "<small id=\"est\" style=\"font-weight:600;color:inherit\"></small>"
-            "<small>Szacunek zak&#322;ada ok. 0,2 mAh na jeden raport (WiFi + MQTT) i 0,1 mA w u&#347;pieniu, "
-            "z 80% pojemno&#347;ci ogniwa. Rzeczywisty czas zale&#380;y od zasi&#281;gu WiFi i uk&#322;adu zasilania. "
-            "W trybie bateryjnym wej&#347;cie w t&#281; konfiguracj&#281; wymaga zwarcia D8 z GND i resetu p&#322;ytki.</small>";
     page += input_field("MQTT broker (URI)", "broker", cur.mqtt_broker, def.mqtt_broker, MAX_FIELD, false);
     page += "<small>Puste pole = warto&#347;&#263; domy&#347;lna (widoczna jako podpowied&#378;).</small>"
             "<button type=\"submit\" name=\"action\" value=\"save\">Zapisz</button>"
@@ -249,21 +218,6 @@ static std::string build_page(const std::string &message, const std::string &tok
             "}"
             "function pickSsid(){var v=$('ssid_sel').value;if(v)$('ssid').value=v;}"
             "scanWifi();"
-            // Szacowany czas pracy na jednym naladowaniu: Iavg = Qraport*3600/T + Isleep [mA], t = 0.8*C/Iavg.
-            // Zasilanie sieciowe (T=0): urzadzenie trzyma WiFi caly czas, ok. 80 mA.
-            "function est(){"
-            "var T=+document.getElementById('period').value;"
-            "var C=+document.getElementById('cap').value;"
-            "var el=document.getElementById('est');"
-            "if(!(C>0)){el.textContent='';return;}"
-            "var I=T===0?80:0.2*3600/T+0.1;"
-            "var h=0.8*C/I;"
-            "var s=h<48?(Math.round(h*10)/10+' h'):(Math.round(h/24*10)/10+' dni');"
-            "el.textContent=T===0?"
-            "('To tryb dla zasilania sieciowego. Z ogniwa po\\u0142\\u0105czenie sta\\u0142e wystarczy\\u0142oby na ok. '+s+'.'):"
-            "('Szacowany czas pracy na jednym na\\u0142adowaniu: ok. '+s+'.');"
-            "}"
-            "window.addEventListener('load',est);"
             "</script>"
             "</body></html>";
     return page;
@@ -378,14 +332,12 @@ static esp_err_t save_post_handler(httpd_req_t *req)
         cfg.wifi_ssid = form["ssid"];
         cfg.mqtt_broker = form["broker"];
         cfg.token = form["token"];
+        cfg.sensor_count = atoi(form["sensors"].c_str());
         // Usun biale znaki na brzegach (wklejanie ze schowka / skan QR czasem dokleja spacje/nowa linie).
         while (!cfg.token.empty() && std::isspace((unsigned char)cfg.token.front()))
             cfg.token.erase(cfg.token.begin());
         while (!cfg.token.empty() && std::isspace((unsigned char)cfg.token.back()))
             cfg.token.pop_back();
-        cfg.imp_per_kwh = form["imp"];
-        cfg.energy_price = form["price"];
-        cfg.report_period = form["period"];
 
         // Puste haslo = bez zmian (ale tylko gdy SSID sie nie zmienilo).
         if (!form["wpass"].empty() || cfg.wifi_ssid != old_ssid)
@@ -408,57 +360,17 @@ static esp_err_t save_post_handler(httpd_req_t *req)
     }
     cfg.main_topic = Configuration::build_topic(cfg.token);
 
-    double price_check = 0.0;
-    if (!cfg.energy_price.empty() && !Configuration::parse_price(cfg.energy_price, price_check))
+    if (!Configuration::valid_sensor_count(cfg.sensor_count))
     {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa cena energii (np. 1,10)");
+        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa liczba czujnikow (1 lub 2)");
         return ESP_FAIL;
     }
-
-    uint32_t imp_check = 0;
-    if (!cfg.imp_per_kwh.empty() && !Configuration::parse_imp_per_kwh(cfg.imp_per_kwh, imp_check))
-    {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa liczba impulsow na kWh (1-100000)");
-        return ESP_FAIL;
-    }
-
-    uint32_t period_check = 0;
-    if (!cfg.report_period.empty() && !Configuration::parse_report_period(cfg.report_period, period_check))
-    {
-        httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowa strategia wysylania danych");
-        return ESP_FAIL;
-    }
-
-    // Stan licznika [kWh] zostaje zachowany takze przy zmianie liczby impulsow na kWh
-    // (zapisane sa impulsy, wiec trzeba je przeliczyc na nowa stala).
-    const uint32_t old_imp = EnergyMeter::instance().imp_per_kwh();
-    const uint32_t new_imp = Configuration::imp_per_kwh(cfg);
-    const bool set_meter = action != "reset" && !form["meter"].empty() && form["meter"] != form["meter_orig"];
-    uint32_t new_pulses = 0;
-    if (set_meter)
-    {
-        if (!EnergyMeter::parse_kwh(form["meter"], new_imp, new_pulses))
-        {
-            httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Nieprawidlowy stan licznika (np. 12345,678)");
-            return ESP_FAIL;
-        }
-    }
-    else if (new_imp != old_imp)
-    {
-        const double kwh = (double)EnergyMeter::instance().pulses() / (double)old_imp;
-        new_pulses = (uint32_t)(kwh * new_imp + 0.5);
-    }
-    const bool update_pulses = set_meter || new_imp != old_imp;
 
     if (Configuration::save(cfg) != ESP_OK)
     {
         httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "Blad zapisu");
         return ESP_FAIL;
     }
-
-    // Stan licznika: ustawiamy tylko gdy pole zostalo zmienione albo zmienila sie liczba impulsow na kWh.
-    if (update_pulses)
-        EnergyMeter::instance().set_pulses(new_pulses);
 
     ESP_LOGI(TAG, "Settings saved, restarting");
     esp_err_t res = send_html(req, "<!DOCTYPE html><html><head><meta charset=\"utf-8\">"
@@ -526,12 +438,11 @@ void ConfigPortal::run(int timeout_s)
 
     ESP_LOGI(TAG, "Config mode for %d s: WiFi '%s', open %s", timeout_s, config_defaults::AP_SSID, s_portal_url);
 
-    // Koniec konfiguracji: telefon polaczyl sie, a potem rozlaczyl na dluzej niz CLIENT_GRACE_S
-    // (grace pozwala przetrwac chwilowe zerwanie), albo nikt sie nie polaczyl przez timeout_s.
-    // Dopoki jakis klient jest polaczony, portal dziala dalej.
+    // Po uplywie timeout_s portal dziala dalej, dopoki jest polaczony jakis klient.
+    // Po jego odlaczeniu czekamy jeszcze CLIENT_GRACE_S (np. na ponowne polaczenie telefonu).
+    // Bez klienta siec znika dopiero po timeout_s - wczesniejsze rozlaczenie telefonu nie skraca okna.
     int idle_ticks = 0;
     int elapsed_ticks = 0;
-    bool had_client = false;
     while (!settings_saved)
     {
         vTaskDelay(100 / portTICK_PERIOD_MS);
@@ -539,13 +450,12 @@ void ConfigPortal::run(int timeout_s)
 
         if (wifi_manager_ap_clients() > 0)
         {
-            had_client = true;
             idle_ticks = 0;
             continue;
         }
         ++idle_ticks;
 
-        if (idle_ticks >= CLIENT_GRACE_S * 10 && (had_client || elapsed_ticks >= timeout_s * 10))
+        if (elapsed_ticks >= timeout_s * 10 && idle_ticks >= CLIENT_GRACE_S * 10)
             break;
     }
 
